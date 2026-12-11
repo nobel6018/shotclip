@@ -62,11 +62,17 @@ pub struct Obj {
     pub b: (f32, f32),
     /// 0xRRGGBB
     pub color: u32,
-    /// 0 = thin, 1 = medium, 2 = thick
+    /// Stroke width in points (`SIZE_MIN..=SIZE_MAX`); text and counters scale with it.
     pub size: u8,
     /// Text: draw the speech-bubble tail (the tip in `b` is kept while it is hidden).
     pub tail: bool,
 }
+
+/// Stroke width range (`Obj::size`, in points: × the capture's scale on HiDPI screens).
+pub const SIZE_MIN: u8 = 1;
+pub const SIZE_MAX: u8 = 40;
+/// Default stroke width: the thinnest of the old three presets.
+pub const SIZE_DEFAULT: u8 = 3;
 
 /// Physical-pixel scale for stroke widths/fonts: captures of HiDPI screens get thicker strokes.
 #[derive(Clone, Copy)]
@@ -74,13 +80,14 @@ pub struct Scale(pub f32);
 
 impl Scale {
     pub fn stroke(self, size: u8) -> f32 {
-        [3.0, 5.0, 9.0][size.min(2) as usize] * self.0
+        size.clamp(SIZE_MIN, SIZE_MAX) as f32 * self.0
     }
+    /// Text follows the stroke width (3 px → 19 px text, 5 → 26, 9 → 40, as the old presets).
     pub fn font_px(self, size: u8) -> i32 {
-        ([18.0, 26.0, 40.0][size.min(2) as usize] * self.0).round() as i32
+        ((8.0 + 3.6 * size.clamp(SIZE_MIN, SIZE_MAX) as f32) * self.0).round() as i32
     }
     pub fn counter_r(self, size: u8) -> f32 {
-        [12.0, 16.0, 22.0][size.min(2) as usize] * self.0
+        (6.0 + 1.8 * size.clamp(SIZE_MIN, SIZE_MAX) as f32) * self.0
     }
     pub fn blur_r(self) -> usize {
         (10.0 * self.0).round().max(4.0) as usize
@@ -489,7 +496,7 @@ pub fn draw(out: &mut Rgba, orig: &Rgba, o: &Obj, s: Scale) {
         Shape::Magnifier(c) => {
             let (x0, y0, x1, y1) = o.norm();
             let r = o.lens_r();
-            let hw = s.stroke(0) / 2.0;
+            let hw = s.stroke(3) / 2.0;
             // Snapshot of the current picture: the lens may cover its own source.
             let src = Rgba { w: cv.img.w, h: cv.img.h, px: cv.img.px.clone() };
             let (sx, sy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
@@ -677,7 +684,7 @@ fn blur_region(out: &mut Rgba, orig: &Rgba, (x0, y0, x1, y1): (usize, usize, usi
 }
 
 /// Most common colour on the rectangle's border (the "background" to erase with).
-fn border_color(img: &Rgba, (x0, y0, x1, y1): (usize, usize, usize, usize)) -> u32 {
+pub fn border_color(img: &Rgba, (x0, y0, x1, y1): (usize, usize, usize, usize)) -> u32 {
     let w = img.w as usize;
     let mut counts = std::collections::HashMap::<u32, u32>::new();
     let mut add = |x: usize, y: usize| {
@@ -694,6 +701,111 @@ fn border_color(img: &Rgba, (x0, y0, x1, y1): (usize, usize, usize, usize)) -> u
         add(x1 - 1, y);
     }
     counts.into_iter().max_by_key(|&(c, n)| (n, c)).map(|(c, _)| c).unwrap_or(0xFFFFFF)
+}
+
+// ---------------------------------------------------------------- toolbar icons
+
+/// `n`×`n` antialiased icon for a tool, `fg` on `bg` (0xRRGGBB). Drawn with the same distance
+/// functions as the annotations, in a 0..1 unit square.
+pub fn tool_icon(t: Tool, n: u32, fg: u32, bg: u32) -> Rgba {
+    let mut img = Rgba { w: n, h: n, px: Vec::with_capacity((n * n * 4) as usize) };
+    for _ in 0..n * n {
+        img.px.extend_from_slice(&[(bg >> 16) as u8, (bg >> 8) as u8, bg as u8, 255]);
+    }
+    let s = n as f32;
+    let k = |p: (f32, f32)| (p.0 * s, p.1 * s);
+    let hw = (s * 0.055).max(0.75); // half stroke
+    let line = |a: (f32, f32), b: (f32, f32)| {
+        let (a, b) = (k(a), k(b));
+        move |x: f32, y: f32| cov(hw, seg_dist(x, y, a, b))
+    };
+    let fill_tri = |t: [(f32, f32); 3]| {
+        let t = t.map(k);
+        move |x: f32, y: f32| cov(0.0, tri_dist(x, y, t))
+    };
+    // (colour, coverage) layers, painted in order.
+    let mut layers: Vec<(u32, Box<dyn Fn(f32, f32) -> f32>)> = Vec::new();
+    let mut add = |c: u32, f: Box<dyn Fn(f32, f32) -> f32>| layers.push((c, f));
+    match t {
+        Tool::Select => {
+            add(fg, Box::new(fill_tri([(0.28, 0.12), (0.28, 0.80), (0.76, 0.58)])));
+            add(fg, Box::new(line((0.45, 0.58), (0.60, 0.88))));
+        }
+        Tool::Arrow => {
+            add(fg, Box::new(line((0.18, 0.82), (0.66, 0.34))));
+            add(fg, Box::new(fill_tri([(0.84, 0.16), (0.50, 0.30), (0.70, 0.50)])));
+        }
+        Tool::Rect => {
+            let r = (0.16 * s, 0.26 * s, 0.84 * s, 0.74 * s);
+            add(fg, Box::new(move |x, y| cov(hw, rect_dist(x, y, r.0, r.1, r.2, r.3).abs())));
+        }
+        Tool::Oval => {
+            let r = (0.14 * s, 0.24 * s, 0.86 * s, 0.76 * s);
+            add(fg, Box::new(move |x, y| cov(hw, ellipse_dist(x, y, r.0, r.1, r.2, r.3).abs())));
+        }
+        Tool::Line => add(fg, Box::new(line((0.18, 0.82), (0.82, 0.18)))),
+        Tool::Pen => {
+            let pts: Vec<(f32, f32)> = (0..=16)
+                .map(|i| {
+                    let u = i as f32 / 16.0;
+                    k((0.14 + 0.72 * u, 0.5 - 0.2 * (u * std::f32::consts::TAU).sin()))
+                })
+                .collect();
+            add(fg, Box::new(move |x, y| pts.windows(2).map(|w| cov(hw, seg_dist(x, y, w[0], w[1]))).fold(0.0, f32::max)));
+        }
+        Tool::Text => {
+            add(fg, Box::new(line((0.24, 0.22), (0.76, 0.22))));
+            add(fg, Box::new(line((0.5, 0.22), (0.5, 0.82))));
+        }
+        Tool::Highlight => {
+            let r = (0.12 * s, 0.36 * s, 0.88 * s, 0.66 * s);
+            add(0xFFD60A, Box::new(move |x, y| cov(0.0, rect_dist(x, y, r.0, r.1, r.2, r.3)) * 0.85));
+            add(fg, Box::new(line((0.22, 0.51), (0.78, 0.51))));
+        }
+        Tool::Blur => {
+            // Mosaic: 3×3 cells of alternating strength.
+            let (o, c) = (0.14 * s, 0.24 * s);
+            add(fg, Box::new(move |x, y| {
+                let (i, j) = (((x - o) / c).floor(), ((y - o) / c).floor());
+                if !(0.0..3.0).contains(&i) || !(0.0..3.0).contains(&j) {
+                    return 0.0;
+                }
+                if (i + j) as i32 % 2 == 0 { 0.9 } else { 0.35 }
+            }));
+        }
+        Tool::Spotlight => {
+            let (a, b) = ((0.1 * s, 0.1 * s, 0.9 * s, 0.9 * s), (0.32 * s, 0.32 * s, 0.68 * s, 0.68 * s));
+            add(fg, Box::new(move |x, y| {
+                let outer = cov(0.0, rect_dist(x, y, a.0, a.1, a.2, a.3));
+                let hole = cov(0.0, rect_dist(x, y, b.0, b.1, b.2, b.3));
+                outer * (1.0 - hole) * 0.45
+            }));
+            add(fg, Box::new(move |x, y| cov(hw * 0.8, rect_dist(x, y, b.0, b.1, b.2, b.3).abs())));
+        }
+        Tool::Magnifier => {
+            let (cx, cy, r) = (0.42 * s, 0.42 * s, 0.26 * s);
+            add(fg, Box::new(move |x, y| cov(hw, ((x - cx).hypot(y - cy) - r).abs())));
+            add(fg, Box::new(line((0.62, 0.62), (0.86, 0.86))));
+        }
+        Tool::Counter => {
+            let (cx, cy, r) = (0.5 * s, 0.5 * s, 0.38 * s);
+            add(fg, Box::new(move |x, y| cov(r, (x - cx).hypot(y - cy))));
+            add(bg, Box::new(line((0.5, 0.32), (0.5, 0.68))));
+            add(bg, Box::new(line((0.41, 0.40), (0.5, 0.32))));
+        }
+        Tool::Erase => {
+            // Eraser: outline with the rubber end filled.
+            let r = (0.14 * s, 0.32 * s, 0.86 * s, 0.68 * s);
+            add(fg, Box::new(move |x, y| cov(hw, rect_dist(x, y, r.0, r.1, r.2, r.3).abs())));
+            let f = (0.14 * s, 0.32 * s, 0.42 * s, 0.68 * s);
+            add(fg, Box::new(move |x, y| cov(0.0, rect_dist(x, y, f.0, f.1, f.2, f.3))));
+        }
+    }
+    let mut cv = Canvas { img: &mut img };
+    for (c, f) in &layers {
+        cv.shade((0.0, 0.0, s, s), *c, |x, y| f(x, y));
+    }
+    img
 }
 
 // ---------------------------------------------------------------- text (GDI)
@@ -778,7 +890,7 @@ mod tests {
         [img.px[i], img.px[i + 1], img.px[i + 2]]
     }
     fn obj(shape: Shape, a: (f32, f32), b: (f32, f32)) -> Obj {
-        Obj { shape, a, b, color: 0xFF0000, size: 1, tail: true }
+        Obj { shape, a, b, color: 0xFF0000, size: 5, tail: true }
     }
 
     #[test]
@@ -809,7 +921,7 @@ mod tests {
         }
         let c = place_lens((20.0, 20.0, 40.0, 40.0), 200, 100);
         assert!(c.0 - 20.0 >= 40.0, "lens beside the area: {c:?}");
-        let o = Obj { shape: Shape::Magnifier(c), a: (20.0, 20.0), b: (40.0, 40.0), color: 0xFF0000, size: 1, tail: true };
+        let o = Obj { shape: Shape::Magnifier(c), a: (20.0, 20.0), b: (40.0, 40.0), color: 0xFF0000, size: 5, tail: true };
         let out = render(&base, &[o], Scale(1.0));
         let (cx, cy) = (c.0 as u32, c.1 as u32);
         assert_eq!(at(&out, cx, cy), [0, 0, 0]);
@@ -965,26 +1077,26 @@ mod sample {
         let o = |shape, a, b, color, size| Obj { shape, a, b, color, size, tail: true };
         let s = Scale(1.0);
         let objs = vec![
-            o(Shape::Arrow, (60.0, 60.0), (300.0, 180.0), 0xE5383B, 0),
-            o(Shape::Arrow, (60.0, 120.0), (300.0, 260.0), 0xE5383B, 1),
-            o(Shape::Arrow, (60.0, 190.0), (300.0, 340.0), 0xE5383B, 2),
-            o(Shape::Rect, (360.0, 40.0), (560.0, 160.0), 0x1E88E5, 1),
-            o(Shape::Oval, (600.0, 40.0), (860.0, 160.0), 0x2DC653, 2),
-            o(Shape::Line, (360.0, 200.0), (560.0, 260.0), 0x8E44AD, 1),
-            o(Shape::Pen(vec![(600.0, 220.0), (640.0, 200.0), (690.0, 260.0), (740.0, 210.0), (800.0, 250.0)]), (0.0, 0.0), (0.0, 0.0), 0xF77F00, 1),
-            o(Shape::Text("텍스트 Text\n두 번째 줄".into()), (360.0, 290.0), (330.0, 380.0), 0xE5383B, 1),
-            o(Shape::Text("노란 말풍선".into()), (560.0, 400.0), (560.0, 400.0), 0xFFD60A, 2),
-            o(Shape::Counter(1), (650.0, 320.0), (650.0, 320.0), 0xE5383B, 1),
-            o(Shape::Counter(2), (710.0, 320.0), (710.0, 320.0), 0x1E88E5, 2),
-            o(Shape::Counter(12), (770.0, 320.0), (770.0, 320.0), 0xFFD60A, 0),
-            o(Shape::Highlight, (36.0, 415.0), (330.0, 448.0), 0xFFE14D, 1),
-            o(Shape::Blur, (200.0, 462.0), (560.0, 500.0), 0, 1),
-            o(Shape::Erase, (560.0, 412.0), (880.0, 450.0), 0, 1),
+            o(Shape::Arrow, (60.0, 60.0), (300.0, 180.0), 0xE5383B, 3),
+            o(Shape::Arrow, (60.0, 120.0), (300.0, 260.0), 0xE5383B, 5),
+            o(Shape::Arrow, (60.0, 190.0), (300.0, 340.0), 0xE5383B, 9),
+            o(Shape::Rect, (360.0, 40.0), (560.0, 160.0), 0x1E88E5, 5),
+            o(Shape::Oval, (600.0, 40.0), (860.0, 160.0), 0x2DC653, 9),
+            o(Shape::Line, (360.0, 200.0), (560.0, 260.0), 0x8E44AD, 5),
+            o(Shape::Pen(vec![(600.0, 220.0), (640.0, 200.0), (690.0, 260.0), (740.0, 210.0), (800.0, 250.0)]), (0.0, 0.0), (0.0, 0.0), 0xF77F00, 5),
+            o(Shape::Text("텍스트 Text\n두 번째 줄".into()), (360.0, 290.0), (330.0, 380.0), 0xE5383B, 5),
+            o(Shape::Text("노란 말풍선".into()), (560.0, 400.0), (560.0, 400.0), 0xFFD60A, 9),
+            o(Shape::Counter(1), (650.0, 320.0), (650.0, 320.0), 0xE5383B, 5),
+            o(Shape::Counter(2), (710.0, 320.0), (710.0, 320.0), 0x1E88E5, 9),
+            o(Shape::Counter(12), (770.0, 320.0), (770.0, 320.0), 0xFFD60A, 3),
+            o(Shape::Highlight, (36.0, 415.0), (330.0, 448.0), 0xFFE14D, 5),
+            o(Shape::Blur, (200.0, 462.0), (560.0, 500.0), 0, 5),
+            o(Shape::Erase, (560.0, 412.0), (880.0, 450.0), 0, 5),
         ];
         let mut objs = objs;
         if std::env::var("SHOTCLIP_ANNOT_SPOT").is_ok() {
-            objs.push(o(Shape::Spotlight, (340.0, 20.0), (880.0, 180.0), 0, 1));
-            objs.push(o(Shape::Magnifier(place_lens((640.0, 300.0, 700.0, 340.0), w, h)), (640.0, 300.0), (700.0, 340.0), 0xE5383B, 1));
+            objs.push(o(Shape::Spotlight, (340.0, 20.0), (880.0, 180.0), 0, 5));
+            objs.push(o(Shape::Magnifier(place_lens((640.0, 300.0, 700.0, 340.0), w, h)), (640.0, 300.0), (700.0, 340.0), 0xE5383B, 5));
         }
         let img = render(&base, &objs, s);
         std::fs::write(out, crate::optimize::encode_png(&img).unwrap()).unwrap();

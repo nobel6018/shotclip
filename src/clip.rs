@@ -199,6 +199,19 @@ pub fn write(hwnd: HWND, out: &Output, expected_seq: Option<u32>) -> bool {
     true
 }
 
+/// Plain text on the clipboard (pasting into an editor text box), line breaks as `\n`.
+pub fn read_text(hwnd: HWND) -> Option<String> {
+    unsafe {
+        if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 {
+            return None;
+        }
+        let _g = open(hwnd)?;
+        let b = get_bytes(CF_UNICODETEXT)?;
+        let w: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0).collect();
+        Some(String::from_utf16_lossy(&w).replace("\r\n", "\n").replace('\r', "\n"))
+    }
+}
+
 /// Puts plain text on the clipboard (OCR result, colour, measurement).
 pub fn write_text(hwnd: HWND, text: &str) -> bool {
     let Some(_g) = open(hwnd) else { return false };

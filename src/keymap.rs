@@ -19,6 +19,8 @@ pub enum Key {
     Down,
     Space,
     F2,
+    Home,
+    End,
     Other,
 }
 
@@ -36,6 +38,8 @@ impl Key {
             0x28 => Key::Down,
             0x20 => Key::Space,
             0x71 => Key::F2,
+            0x24 => Key::Home,
+            0x23 => Key::End,
             0x30..=0x39 | 0x41..=0x5A => Key::Char(vk as u8 as char),
             0x60..=0x69 => Key::Char((b'0' + (vk - 0x60) as u8) as char), // numpad digits
             0xDB => Key::Char('['),
